@@ -1,0 +1,462 @@
+/*
+ * M35080 EEPROM - Leitor/Escritor BMW E46 Motometer
+ * Arduino Uno
+ *
+ * LIGACOES:
+ * Arduino 3.3V -> VCC  (pino 8 chip)
+ * Arduino GND  -> VSS  (pino 1 chip)
+ * Arduino 10   -> S/CS (pino 2 chip)
+ * Arduino 9    -> W/WP (pino 3 chip)
+ * Arduino 12   -> Q/MISO (pino 4 chip)
+ * pino 5 chip  -> NC (nao ligar)
+ * Arduino 13   -> C/SCK (pino 6 chip)
+ * Arduino 11   -> D/MOSI (pino 7 chip)
+ * Arduino 3.3V -> VCC (pino 8 chip)
+ *
+ * IMPORTANTE: Dessolder o chip antes de ler/escrever!
+ * Serial Monitor: 115200 baud, "No line ending"
+ */
+
+#include <SPI.h>
+
+// --- Pinos ---
+#define PIN_CS  10
+#define PIN_WP  9
+
+// --- Comandos M35080 ---
+#define CMD_WREN  0x06
+#define CMD_WRDI  0x04
+#define CMD_RDSR  0x05
+#define CMD_WRSR  0x01
+#define CMD_READ  0x03
+#define CMD_WRITE 0x02
+#define CMD_WRINC 0x07
+
+// --- Bits de status ---
+#define ST_SRWD 0x80
+#define ST_BP1  0x08
+#define ST_BP0  0x04
+#define ST_WEL  0x02
+#define ST_WIP  0x01
+
+// SPI lento para maior fiabilidade
+static const SPISettings SPI_CFG(200000, MSBFIRST, SPI_MODE0);
+
+// Buffer EEPROM 1024 bytes
+static uint8_t mem[0x400];
+static uint16_t vin_off = 0x7A;
+
+// --- Helpers ---
+#define CS_ON()     digitalWrite(PIN_CS, LOW)
+#define CS_OFF()    digitalWrite(PIN_CS, HIGH)
+#define WP_ON()     digitalWrite(PIN_WP, LOW)   // WP LOW = escrita permitida
+#define WP_OFF()    digitalWrite(PIN_WP, HIGH)  // WP HIGH = protegido
+
+// ======================================================
+// STATUS
+// ======================================================
+uint8_t ler_status() {
+  SPI.beginTransaction(SPI_CFG);
+  CS_ON();
+  SPI.transfer(CMD_RDSR);
+  uint8_t v = SPI.transfer(0x00);
+  CS_OFF();
+  SPI.endTransaction();
+  return v;
+}
+
+void aguardar_escrita() {
+  uint8_t t = 0;
+  while ((ler_status() & ST_WIP) && t++ < 100) delay(5);
+}
+
+void mostrar_status() {
+  uint8_t s = ler_status();
+  Serial.print(F("\n[STATUS] 0x"));
+  if (s < 16) Serial.print('0');
+  Serial.println(s, HEX);
+  Serial.print(F("  Bloqueio global (SRWD): ")); Serial.println(s & ST_SRWD ? F("SIM") : F("nao"));
+  Serial.print(F("  Block Protect 1 (BP1) : ")); Serial.println(s & ST_BP1  ? F("SIM") : F("nao"));
+  Serial.print(F("  Block Protect 0 (BP0) : ")); Serial.println(s & ST_BP0  ? F("SIM") : F("nao"));
+  Serial.print(F("  Escrita ativa   (WEL) : ")); Serial.println(s & ST_WEL  ? F("SIM") : F("nao"));
+  Serial.print(F("  Escrita a correr(WIP) : ")); Serial.println(s & ST_WIP  ? F("SIM") : F("nao"));
+}
+
+// ======================================================
+// DESBLOQUEIO
+// ======================================================
+bool desbloquear() {
+  Serial.println(F("\n[DESBLOQUEAR] A desbloquear chip..."));
+
+  // Sequencia especial: WP alto -> WREN -> WP baixo -> WREN -> WRSR(0x00)
+  WP_OFF();
+  delay(10);
+  SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WREN); CS_OFF(); SPI.endTransaction();
+  delay(5);
+
+  WP_ON();
+  delay(5);
+  SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WREN); CS_OFF(); SPI.endTransaction();
+  delay(5);
+
+  SPI.beginTransaction(SPI_CFG);
+  CS_ON();
+  SPI.transfer(CMD_WRSR);
+  SPI.transfer(0x00);
+  CS_OFF();
+  SPI.endTransaction();
+
+  aguardar_escrita();
+  WP_OFF();
+
+  uint8_t s = ler_status();
+  if (s & (ST_SRWD | ST_BP1 | ST_BP0)) {
+    Serial.print(F("[DESBLOQUEAR] FALHOU! Status: 0x"));
+    Serial.println(s, HEX);
+    return false;
+  }
+  Serial.println(F("[DESBLOQUEAR] OK!"));
+  return true;
+}
+
+// ======================================================
+// LEITURA EEPROM
+// ======================================================
+void ler_eeprom() {
+  Serial.println(F("\n[LEITURA] A ler 1024 bytes..."));
+  SPI.beginTransaction(SPI_CFG);
+  CS_ON();
+  SPI.transfer(CMD_READ);
+  SPI.transfer(0x00);
+  SPI.transfer(0x00);
+  for (uint16_t i = 0; i < 0x400; i++) mem[i] = SPI.transfer(0x00);
+  CS_OFF();
+  SPI.endTransaction();
+  Serial.println(F("[LEITURA] Concluida!"));
+}
+
+// ======================================================
+// DUMP HEX
+// ======================================================
+void mostrar_dump() {
+  Serial.println(F("\n===== DUMP EEPROM ====="));
+  for (uint16_t i = 0; i < 0x400; i++) {
+    if (i % 16 == 0) {
+      Serial.println();
+      if (i == 0x000) Serial.println(F("-- ODOMETRO (registos incrementais) --"));
+      if (i == 0x020) Serial.println(F("-- DADOS GERAIS --"));
+      if (i < 0x100) Serial.print('0');
+      if (i < 0x010) Serial.print('0');
+      Serial.print(i, HEX);
+      Serial.print(F(": "));
+    }
+    if (mem[i] < 0x10) Serial.print('0');
+    Serial.print(mem[i], HEX);
+    Serial.print(' ');
+  }
+  Serial.println(F("\n===== FIM ====="));
+}
+
+// ======================================================
+// ODOMETRO
+// ======================================================
+uint32_t calcular_km() {
+  struct { uint16_t v; uint8_t n; } vals[16];
+  uint8_t c = 0xFF;
+  for (uint8_t i = 0; i < 16; i++) {
+    uint16_t val = ((uint16_t)mem[i*2] << 8) | mem[i*2+1];
+    if (c == 0xFF || val != vals[c].v) { c++; vals[c].v = val; vals[c].n = 1; }
+    else vals[c].n++;
+  }
+  if (c == 0) return (uint32_t)vals[0].v * 16;
+  if (c == 1) return (uint32_t)vals[1].v * 16 + vals[0].n;
+  return 0xFFFFFFFF;
+}
+
+void mostrar_km() {
+  uint32_t km = calcular_km();
+  Serial.print(F("\n[KM] "));
+  if (km == 0xFFFFFFFF) Serial.println(F("ERRO - chip nao lido corretamente"));
+  else { Serial.print(km); Serial.println(F(" km")); }
+}
+
+bool escrever_km(uint32_t novo_km) {
+  uint32_t atual = calcular_km();
+  Serial.print(F("\n[KM] Atual: ")); Serial.print(atual); Serial.print(F(" | Novo: ")); Serial.println(novo_km);
+  if (novo_km < atual) {
+    Serial.println(F("[ERRO] Nao e possivel diminuir km (chip incremental)!"));
+    return false;
+  }
+  uint16_t v = novo_km >> 4;
+  uint16_t r = novo_km & 0x0F;
+  for (uint8_t i = 0; i < 16; i++) {
+    uint16_t nv  = (r > 0) ? (v + 1) : v;
+    if (r > 0) r--;
+    uint16_t old = ((uint16_t)mem[i*2] << 8) | mem[i*2+1];
+    if (nv <= old) continue;
+    Serial.print(F("  Reg ")); Serial.print(i); Serial.print(F(" -> 0x")); Serial.println(nv, HEX);
+    WP_ON();
+    SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WREN); CS_OFF(); SPI.endTransaction();
+    delay(5);
+    if (!(ler_status() & ST_WEL)) {
+      Serial.println(F("[ERRO] Escrita nao ativada!"));
+      WP_OFF(); return false;
+    }
+    SPI.beginTransaction(SPI_CFG);
+    CS_ON();
+    SPI.transfer(CMD_WRINC);
+    SPI.transfer(0x00);
+    SPI.transfer(i * 2);
+    SPI.transfer((uint8_t)(nv >> 8));
+    SPI.transfer((uint8_t)(nv & 0xFF));
+    CS_OFF();
+    SPI.endTransaction();
+    aguardar_escrita();
+    if (ler_status() & 0x10) {
+      Serial.println(F("[ERRO] Escrita incremental falhou!"));
+      WP_OFF(); return false;
+    }
+    SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WRDI); CS_OFF(); SPI.endTransaction();
+    WP_OFF();
+    delay(5);
+  }
+  Serial.println(F("[KM] Escrito com sucesso!"));
+  return true;
+}
+
+// ======================================================
+// VIN
+// ======================================================
+bool validar_vin_raw(const uint8_t *p) {
+  return (p[0]>='A'&&p[0]<='Z') && (p[1]>='A'&&p[1]<='Z') &&
+         (p[2]>>4)<10 && (p[2]&0xF)<10 &&
+         (p[3]>>4)<10 && (p[3]&0xF)<10 &&
+         (p[4]>>4)<10 && (p[4]&0xF)==0;
+}
+
+void encontrar_vin_offset() {
+  // Procura todos os matches e usa o ULTIMO encontrado
+  // (o VIN real tende a estar mais fundo na EEPROM)
+  int16_t found = -1;
+  uint8_t count = 0;
+  for (uint16_t i = 0; i < 0x3FB; i++) {
+    if (!validar_vin_raw(mem + i)) continue;
+    found = i;
+    count++;
+    Serial.print(F("[VIN] Match em 0x")); Serial.println(i, HEX);
+  }
+  if (found < 0) {
+    Serial.println(F("[VIN] Nao encontrado - a usar 0x200"));
+    vin_off = 0x200;
+  } else {
+    vin_off = found;
+    Serial.print(F("[VIN] A usar offset: 0x")); Serial.println(vin_off, HEX);
+  }
+}
+
+void mostrar_vin() {
+  encontrar_vin_offset();
+  const uint8_t *p = mem + vin_off;
+  Serial.print(F("\n[VIN] "));
+  Serial.print((char)p[0]);
+  Serial.print((char)p[1]);
+  Serial.print(p[2]>>4,  HEX);
+  Serial.print(p[2]&0xF, HEX);
+  Serial.print(p[3]>>4,  HEX);
+  Serial.print(p[3]&0xF, HEX);
+  Serial.println(p[4]>>4, HEX);
+  Serial.print(F("  offset: 0x")); Serial.println(vin_off, HEX);
+}
+
+bool escrever_vin(const char *vin) {
+  // Formato: 2 letras maiusculas + 5 digitos, ex: KE08138
+  uint8_t len = strlen(vin);
+  if (len != 7) {
+    Serial.println(F("[ERRO] VIN deve ter 7 caracteres: 2 letras + 5 digitos (ex: KE08138)"));
+    return false;
+  }
+  for (uint8_t i = 0; i < 2; i++) {
+    if (vin[i] < 'A' || vin[i] > 'Z') {
+      Serial.println(F("[ERRO] Primeiros 2 chars devem ser letras maiusculas (A-Z)"));
+      return false;
+    }
+  }
+  for (uint8_t i = 2; i < 7; i++) {
+    if (vin[i] < '0' || vin[i] > '9') {
+      Serial.println(F("[ERRO] Chars 3 a 7 devem ser digitos (0-9)"));
+      return false;
+    }
+  }
+
+  uint8_t vb[5];
+  vb[0] = vin[0];
+  vb[1] = vin[1];
+  vb[2] = ((vin[2]-'0')<<4) | (vin[3]-'0');
+  vb[3] = ((vin[4]-'0')<<4) | (vin[5]-'0');
+  vb[4] = ((vin[6]-'0')<<4);
+
+  encontrar_vin_offset();
+  Serial.print(F("[VIN] A escrever em offset 0x")); Serial.println(vin_off, HEX);
+
+  WP_ON();
+  SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WREN); CS_OFF(); SPI.endTransaction();
+  delay(5);
+
+  if (!(ler_status() & ST_WEL)) {
+    Serial.println(F("[ERRO] Escrita nao ativada! Faz desbloqueio primeiro (opcao 2)"));
+    WP_OFF();
+    return false;
+  }
+
+  SPI.beginTransaction(SPI_CFG);
+  CS_ON();
+  SPI.transfer(CMD_WRITE);
+  SPI.transfer((uint8_t)(vin_off >> 8));
+  SPI.transfer((uint8_t)(vin_off & 0xFF));
+  for (uint8_t i = 0; i < 5; i++) SPI.transfer(vb[i]);
+  CS_OFF();
+  SPI.endTransaction();
+
+  aguardar_escrita();
+
+  SPI.beginTransaction(SPI_CFG); CS_ON(); SPI.transfer(CMD_WRDI); CS_OFF(); SPI.endTransaction();
+  WP_OFF();
+
+  Serial.print(F("[VIN] Escrito: ")); Serial.println(vin);
+  return true;
+}
+
+// ======================================================
+// MENU
+// ======================================================
+void mostrar_menu() {
+  Serial.println(F("\n========================================"));
+  Serial.println(F("   M35080 Tool - BMW E46 Motometer"));
+  Serial.println(F("========================================"));
+  Serial.println(F("  1 - Ver status do chip"));
+  Serial.println(F("  2 - Desbloquear chip"));
+  Serial.println(F("  3 - Ler e mostrar KM + VIN"));
+  Serial.println(F("  4 - Dump hex completo"));
+  Serial.println(F("  5 - Escrever novos KM"));
+  Serial.println(F("  6 - Escrever novo VIN"));
+  Serial.println(F("========================================"));
+  Serial.println(F("Opcao (1-6):"));
+}
+
+// Le uma linha do serial (aguarda Enter)
+String ler_linha() {
+  String s = "";
+  while (true) {
+    if (Serial.available()) {
+      char c = Serial.read();
+      if (c == '\n' || c == '\r') {
+        if (s.length() > 0) return s;
+      } else {
+        s += c;
+        Serial.print(c);
+      }
+    }
+  }
+}
+
+// ======================================================
+// SETUP
+// ======================================================
+void setup() {
+  pinMode(PIN_CS, OUTPUT);
+  pinMode(PIN_WP, OUTPUT);
+  CS_OFF();
+  WP_OFF();
+  SPI.begin();
+  SPI.setClockDivider(SPI_CLOCK_DIV64);
+  Serial.begin(115200);
+  delay(300);
+  Serial.println(F("\n[BOOT] M35080 Tool pronto!"));
+  Serial.println(F("[BOOT] Chip tem de estar DESSOLDADO da placa!"));
+  mostrar_menu();
+}
+
+// ======================================================
+// LOOP
+// ======================================================
+void loop() {
+  if (!Serial.available()) return;
+
+  char op = Serial.read();
+
+  // Ignorar \r \n e espacos
+  if (op == '\r' || op == '\n' || op == ' ') return;
+
+  // Limpar resto do buffer
+  delay(10);
+  while (Serial.available()) Serial.read();
+
+  Serial.print(F("\n>> Opcao: "));
+  Serial.println(op);
+
+  switch (op) {
+
+    case '1':
+      mostrar_status();
+      break;
+
+    case '2':
+      desbloquear();
+      mostrar_status();
+      break;
+
+    case '3':
+      ler_eeprom();
+      mostrar_km();
+      mostrar_vin();
+      break;
+
+    case '4':
+      ler_eeprom();
+      mostrar_dump();
+      break;
+
+    case '5': {
+      ler_eeprom();
+      mostrar_km();
+      Serial.println(F("\nIntroduz os novos KM e prime Enter:"));
+      String entrada = ler_linha();
+      uint32_t novos_km = strtoul(entrada.c_str(), NULL, 10);
+      if (novos_km == 0) {
+        Serial.println(F("[ERRO] Valor invalido!"));
+      } else {
+        if (escrever_km(novos_km)) {
+          ler_eeprom();
+          mostrar_km();
+        }
+      }
+      break;
+    }
+
+    case '6': {
+      ler_eeprom();
+      mostrar_vin();
+      Serial.println(F("\nIntroduz o novo VIN (7 chars, ex: KE08138) e prime Enter:"));
+      String entrada = ler_linha();
+      entrada.trim();
+      entrada.toUpperCase();
+      char vin_buf[8];
+      memset(vin_buf, 0, 8);
+      entrada.toCharArray(vin_buf, 8);
+      if (escrever_vin(vin_buf)) {
+        ler_eeprom();
+        mostrar_vin();
+      }
+      break;
+    }
+
+    default:
+      // Nao mostrar erro para caracteres invisiveis que possam escapar
+      if (op >= '0' && op <= '9') {
+        Serial.println(F("[ERRO] Opcao invalida! Escolhe entre 1 e 6."));
+      }
+      break;
+  }
+
+  mostrar_menu();
+}
